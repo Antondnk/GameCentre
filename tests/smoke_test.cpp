@@ -110,6 +110,31 @@ int main() {
     const auto vr = center.resources().find_all([](const Resource& r) { return r.type_tag() == "VR"; });
     check(!vr.empty(), "vr zones seeded");
 
+    // Изменение брони и рекомендации при конфликте.
+    {
+        const Minutes when = (now / kMinutesPerDay + 20) * kMinutesPerDay + 12 * 60;
+        const auto own = center.create_booking(adult->id(), 2, TimeSlot(when, 60), 1, now);
+        check(throws<BookingConflictException>([&] { center.create_booking(kid->id(), 2, TimeSlot(when, 60), 1, now); }),
+              "conflict before alternatives");
+        center.deposit(kid->id(), Money::from_double(100), now);
+        const auto alternatives = center.suggest_alternatives(kid->id(), 2, TimeSlot(when, 60), 1);
+        check(!alternatives.empty(), "alternatives found");
+        check(alternatives.front().resource_id == 2 && alternatives.front().start > when, "next free time first");
+        check(center.is_resource_free(alternatives.back().resource_id, TimeSlot(alternatives.back().start, 60)),
+              "alternative is free");
+        const Money before = center.get_client(adult->id())->balance();
+        center.update_booking(own->id(), adult->id(), TimeSlot(when + 120, 120), 1, now);
+        check(own->slot().duration() == 120 && own->slot().start() == when + 120, "booking rescheduled");
+        check(center.get_client(adult->id())->balance() < before, "surcharge withdrawn");
+        check(throws<AccessDeniedException>(
+                  [&] { center.update_booking(own->id(), kid->id(), TimeSlot(when, 60), 1, now); }),
+              "foreign booking edit denied");
+        check(throws<InvalidInputException>(
+                  [&] { center.update_booking(own->id(), adult->id(), TimeSlot(now - 60, 60), 1, now); }),
+              "edit into the past denied");
+        center.cancel_booking(own->id(), adult->id(), now);
+    }
+
     // Сохранение и загрузка.
     const std::string dir = (std::filesystem::temp_directory_path() / "gc_smoke").string();
     center.save_all(dir);

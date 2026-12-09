@@ -17,6 +17,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QResizeEvent>
 #include <QScrollArea>
 #include <QSpinBox>
 #include <QStackedWidget>
@@ -178,6 +179,12 @@ void MainWindow::show_page(int index) {
     page_title_->setText(page_titles_[static_cast<std::size_t>(index)]);
     update_nav_icons();
     refresh_all();
+    // После показа страницы ширина области известна точно: подгоняем число колонок магазина.
+    QTimer::singleShot(0, this, [this] {
+        if (shop_grid_ != nullptr && stack_->currentWidget() == shop_page_ && shop_columns() != shop_cols_) {
+            refresh_shop();
+        }
+    });
 }
 
 // ------------------------------------------------------------------ страницы
@@ -325,6 +332,7 @@ void MainWindow::build_timeline_page() {
     timeline_ = new TimelineView(center_, page);
     timeline_->set_viewer(user_->id(), is_client());
     timeline_->set_day(to_day_index(QDate::currentDate()));
+    timeline_->set_booking_handler([this](int id) { open_booking(id); });
     auto* scroll = new QScrollArea(page);
     scroll->setWidgetResizable(true);
     scroll->setWidget(timeline_);
@@ -340,11 +348,29 @@ void MainWindow::build_timeline_page() {
     legend->setObjectName("muted");
     layout->addWidget(legend);
 
+    auto* hint = new QLabel(is_client() ? "Ваши брони. Щёлкните по брони на шкале или дважды по строке таблицы, чтобы изменить или отменить её."
+                                        : "Все брони. Щёлкните по брони на шкале или дважды по строке таблицы, чтобы изменить или отменить её.",
+                            page);
+    hint->setObjectName("muted");
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
     bookings_table_ = make_table(page, {"№", "Тип", "Клиент", "Ресурсы", "Время", "Стоимость"});
     layout->addWidget(bookings_table_, 2);
-    auto* cancel = new QPushButton("Отменить выбранную бронь", page);
+    connect(bookings_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+        if (bookings_table_->item(row, 0) != nullptr) {
+            open_booking(bookings_table_->item(row, 0)->text().toInt());
+        }
+    });
+    auto* actions = new QHBoxLayout();
+    actions->addStretch();
+    auto* edit = new QPushButton("Изменить выбранную", page);
+    auto* cancel = new QPushButton("Отменить выбранную", page);
+    cancel->setObjectName("danger");
+    connect(edit, &QPushButton::clicked, this, [this] { on_edit_booking_clicked(); });
     connect(cancel, &QPushButton::clicked, this, [this] { on_cancel_booking_clicked(); });
-    layout->addWidget(cancel, 0, Qt::AlignRight);
+    actions->addWidget(edit);
+    actions->addWidget(cancel);
+    layout->addLayout(actions);
 
     connect(timeline_date_, &QDateEdit::dateChanged, this,
             [this](const QDate& date) { timeline_->set_day(to_day_index(date)); });
@@ -385,6 +411,7 @@ void MainWindow::build_event_page() {
     start_edit_ = new QDateTimeEdit(QDateTime::currentDateTime().addDays(1), page);
     start_edit_->setTime(QTime(14, 0));
     start_edit_->setCalendarPopup(true);
+    start_edit_->setMinimumDateTime(QDateTime::currentDateTime());
     start_edit_->setDisplayFormat("yyyy-MM-dd HH:mm");
     stages_spin_ = new QSpinBox(page);
     stages_spin_->setRange(1, 5);
@@ -423,7 +450,7 @@ void MainWindow::refresh_all() {
     refresh_hall_map();
     refresh_bookings();
     timeline_->reload();
-    if (shop_list_) {
+    if (shop_grid_) {
         refresh_shop();
     }
     if (history_table_) {
@@ -464,12 +491,16 @@ void MainWindow::set_stat(const std::string& key, const QString& text) {
 }
 
 std::vector<std::shared_ptr<gc::Booking>> MainWindow::visible_bookings() const {
+    // Клиент видит только свои брони; чужие доступны только персоналу.
     std::vector<std::shared_ptr<gc::Booking>> shown;
     for (const auto& booking : center_.bookings().values()) {
         if (!is_client() || booking->client_id() == user_->id()) {
             shown.push_back(booking);
         }
     }
+    std::sort(shown.begin(), shown.end(), [](const std::shared_ptr<gc::Booking>& a, const std::shared_ptr<gc::Booking>& b) {
+        return a->slot().start() < b->slot().start();
+    });
     return shown;
 }
 
@@ -647,10 +678,7 @@ void MainWindow::on_zone_clicked(int resource_id) {
                     return;
                 }
             }
-            const gc::Money cost = center_.start_session(user_->id(), resource_id, minutes, guests, now);
-            commit();
-            refresh_all();
-            QMessageBox::information(this, "Сеанс начат", "Списано: " + money_text(cost));
+            start_session_on(resource_id, minutes, guests);
         } else if (clicked == second && is_client()) {
             on_book_clicked(resource_id);
         } else if (clicked == first) {
@@ -671,15 +699,74 @@ void MainWindow::on_book_clicked(int preselected_resource_id) {
         if (dialog.exec() != QDialog::Accepted) {
             return;
         }
-        const auto booking = center_.create_booking(user_->id(), dialog.resource_id(),
-                                                    gc::TimeSlot(dialog.start(), dialog.minutes()), dialog.guests(),
-                                                    gc::timeutil::now_minutes());
+        book_resource(dialog.resource_id(), dialog.start(), dialog.minutes(), dialog.guests());
+    });
+}
+
+void MainWindow::book_resource(int resource_id, gc::Minutes start, int minutes, int guests) {
+    const gc::TimeSlot slot(start, minutes);
+    try {
+        const auto booking = center_.create_booking(user_->id(), resource_id, slot, guests, gc::timeutil::now_minutes());
         commit();
         refresh_all();
         QMessageBox::information(this, "Бронь создана",
                                  "Бронь №" + QString::number(booking->id()) + ", списано: " +
                                      money_text(booking->price()));
-    });
+    } catch (const gc::GameCenterException& error) {
+        offer_alternatives(qs(error.what()), resource_id, slot, guests,
+                           [this, minutes, guests](const gc::Alternative& choice) {
+                               book_resource(choice.resource_id, choice.start, minutes, guests);
+                           });
+    }
+}
+
+void MainWindow::start_session_on(int resource_id, int minutes, int guests) {
+    const gc::Minutes now = gc::timeutil::now_minutes();
+    try {
+        const gc::Money cost = center_.start_session(user_->id(), resource_id, minutes, guests, now);
+        commit();
+        refresh_all();
+        QMessageBox::information(this, "Сеанс начат", "Списано: " + money_text(cost));
+    } catch (const gc::GameCenterException& error) {
+        offer_alternatives(qs(error.what()), resource_id, gc::TimeSlot(now, minutes), guests,
+                           [this, minutes, guests](const gc::Alternative& choice) {
+                               if (choice.start <= gc::timeutil::now_minutes() + 14) {
+                                   start_session_on(choice.resource_id, minutes, guests);
+                               } else {
+                                   book_resource(choice.resource_id, choice.start, minutes, guests);
+                               }
+                           });
+    }
+}
+
+// Показывает причину отказа и подходящие варианты: другое время или другой ресурс.
+void MainWindow::offer_alternatives(const QString& error, int resource_id, const gc::TimeSlot& slot, int guests,
+                                    const std::function<void(const gc::Alternative&)>& apply) {
+    std::vector<gc::Alternative> options;
+    try {
+        options = center_.suggest_alternatives(user_->id(), resource_id, slot, guests);
+    } catch (const gc::GameCenterException&) {
+        options.clear();
+    }
+    if (options.empty()) {
+        QMessageBox::warning(this, "Ошибка", error + "\n\nПодходящих вариантов на это время не найдено.");
+        return;
+    }
+
+    const auto client = center_.get_client(user_->id());
+    QStringList lines;
+    for (const gc::Alternative& option : options) {
+        const auto resource = center_.resources().get(option.resource_id);
+        const gc::Money price = center_.quote(*client, *resource, gc::TimeSlot(option.start, slot.duration()), guests);
+        lines << qs(resource->name()) + " (" + qs(resource->kind()) + ")  ·  " +
+                     qs(gc::timeutil::format_datetime(option.start)) + "  ·  " + money_text(price) + "  ·  " +
+                     qs(option.note);
+    }
+    AlternativesDialog dialog(error, lines, this);
+    if (dialog.exec() != QDialog::Accepted || dialog.chosen() < 0) {
+        return;
+    }
+    run_guarded([&] { apply(options[static_cast<std::size_t>(dialog.chosen())]); });
 }
 
 void MainWindow::on_deposit_clicked() {
@@ -697,17 +784,117 @@ void MainWindow::on_deposit_clicked() {
 }
 
 void MainWindow::on_cancel_booking_clicked() {
-    run_guarded([this] {
-        const int id = selected_id(bookings_table_);
-        if (id < 0) {
-            QMessageBox::information(this, "Отмена брони", "Выберите бронь в таблице.");
+    const int id = selected_id(bookings_table_);
+    if (id < 0) {
+        QMessageBox::information(this, "Отмена брони", "Выберите бронь в таблице.");
+        return;
+    }
+    run_guarded([this, id] { cancel_booking_by_id(id); });
+}
+
+void MainWindow::on_edit_booking_clicked() {
+    const int id = selected_id(bookings_table_);
+    if (id < 0) {
+        QMessageBox::information(this, "Изменение брони", "Выберите бронь в таблице.");
+        return;
+    }
+    run_guarded([this, id] { edit_booking_by_id(id); });
+}
+
+void MainWindow::cancel_booking_by_id(int booking_id) {
+    const gc::Minutes now = gc::timeutil::now_minutes();
+    const auto booking = center_.bookings().get(booking_id);
+    if (booking->slot().start() <= now) {
+        throw gc::InvalidInputException("Бронь уже началась, отмена невозможна");
+    }
+    const gc::Money refund = center_.refund_amount(booking_id, now);
+    const QString question = "Отменить бронь №" + QString::number(booking_id) + "?\nВозврат: " + money_text(refund) +
+                             " из " + money_text(booking->price()) +
+                             "\n(≥ 24 ч до начала — 100 %, ≥ 2 ч — 50 %, позже — без возврата)";
+    if (QMessageBox::question(this, "Отмена брони", question) != QMessageBox::Yes) {
+        return;
+    }
+    const gc::Money paid_back = center_.cancel_booking(booking_id, is_client() ? user_->id() : -1, now);
+    note("Отменена бронь #" + QString::number(booking_id));
+    commit();
+    refresh_all();
+    QMessageBox::information(this, "Бронь отменена", "Возврат: " + money_text(paid_back));
+}
+
+void MainWindow::edit_booking_by_id(int booking_id) {
+    const gc::Minutes now = gc::timeutil::now_minutes();
+    const auto booking = center_.bookings().get(booking_id);
+    if (is_client() && booking->client_id() != user_->id()) {
+        throw gc::AccessDeniedException("Нельзя изменить чужую бронь");
+    }
+    if (std::dynamic_pointer_cast<gc::EventBooking>(booking)) {
+        throw gc::InvalidInputException("Мероприятие нельзя изменить: отмените его и создайте заново");
+    }
+    if (booking->slot().start() <= now) {
+        throw gc::InvalidInputException("Бронь уже началась, изменение невозможно");
+    }
+    BookingDialog dialog(center_, booking->resource_id(), this, booking.get());
+    if (dialog.exec() != QDialog::Accepted) {
+        return;
+    }
+    const gc::Money before = booking->price();
+    center_.update_booking(booking_id, is_client() ? user_->id() : -1, gc::TimeSlot(dialog.start(), dialog.minutes()),
+                           dialog.guests(), now);
+    note("Изменена бронь #" + QString::number(booking_id));
+    commit();
+    refresh_all();
+    QMessageBox::information(this, "Бронь изменена",
+                             "Новая стоимость: " + money_text(booking->price()) + " (было " + money_text(before) + ")");
+}
+
+// Щелчок по брони (на шкале или в таблице): сведения и действия.
+void MainWindow::open_booking(int booking_id) {
+    run_guarded([this, booking_id] {
+        const auto booking = center_.bookings().find(booking_id);
+        if (!booking) {
             return;
         }
-        const gc::Money refund =
-            center_.cancel_booking(id, is_client() ? user_->id() : -1, gc::timeutil::now_minutes());
-        commit();
-        refresh_all();
-        QMessageBox::information(this, "Бронь отменена", "Возврат: " + money_text(refund));
+        if (is_client() && booking->client_id() != user_->id()) {
+            QMessageBox::information(this, "Бронь", "Подробности чужой брони недоступны.");
+            return;
+        }
+        const gc::Minutes now = gc::timeutil::now_minutes();
+        const bool is_event = std::dynamic_pointer_cast<gc::EventBooking>(booking) != nullptr;
+        const bool started = booking->slot().start() <= now;
+        const auto owner = center_.users().find(booking->client_id());
+
+        QString text = "<b>" + qs(booking->title()) + "</b> (№" + QString::number(booking->id()) + ")<br>" +
+                       "Ресурсы: " + booking_resource_names(*booking) + "<br>" +
+                       "Время: " + qs(gc::timeutil::format_datetime(booking->slot().start())) + " — " +
+                       qs(gc::timeutil::format_datetime(booking->slot().end())) + "<br>" +
+                       "Участников: " + QString::number(booking->guests()) + "<br>" +
+                       "Стоимость: " + money_text(booking->price());
+        if (!is_client() && owner) {
+            text += "<br>Клиент: " + qs(owner->full_name());
+        }
+        if (started) {
+            text += "<br><i>Бронь уже началась — изменить или отменить нельзя.</i>";
+        }
+
+        QMessageBox box(this);
+        box.setWindowTitle("Бронь №" + QString::number(booking->id()));
+        box.setTextFormat(Qt::RichText);
+        box.setText(text);
+        QPushButton* edit = nullptr;
+        QPushButton* cancel = nullptr;
+        if (!started) {
+            if (!is_event) {
+                edit = box.addButton("Изменить", QMessageBox::ActionRole);
+            }
+            cancel = box.addButton("Отменить бронь", QMessageBox::DestructiveRole);
+        }
+        box.addButton("Закрыть", QMessageBox::RejectRole);
+        box.exec();
+        if (edit != nullptr && box.clickedButton() == edit) {
+            edit_booking_by_id(booking_id);
+        } else if (cancel != nullptr && box.clickedButton() == cancel) {
+            cancel_booking_by_id(booking_id);
+        }
     });
 }
 
@@ -803,4 +990,13 @@ int MainWindow::selected_id(QTableWidget* table) {
         return -1;
     }
     return table->item(row, 0)->text().toInt();
+}
+
+void MainWindow::resizeEvent(QResizeEvent* event) {
+    QMainWindow::resizeEvent(event);
+    // Сетка карточек магазина подстраивается под ширину окна.
+    if (shop_grid_ != nullptr && stack_ != nullptr && stack_->currentWidget() == shop_page_ &&
+        shop_columns() != shop_cols_) {
+        refresh_shop();
+    }
 }

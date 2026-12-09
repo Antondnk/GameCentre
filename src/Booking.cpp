@@ -25,6 +25,12 @@ bool Booking::conflicts_with(int resource_id, const TimeSlot& slot) const {
     return resource_id == resource_id_ && slot_.overlaps(slot);
 }
 
+void Booking::reschedule(const TimeSlot& slot, int guests, const Money& price) {
+    slot_ = slot;
+    guests_ = guests;
+    price_ = price;
+}
+
 std::vector<std::string> Booking::base_fields(const std::string& tag) const {
     return {tag,
             std::to_string(id_),

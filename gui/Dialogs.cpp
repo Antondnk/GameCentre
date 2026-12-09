@@ -11,6 +11,9 @@
 #include <QGridLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QPushButton>
+#include <QVBoxLayout>
 #include <QSpinBox>
 
 #include "Exceptions.h"
@@ -30,9 +33,10 @@ QDialogButtonBox* make_buttons(QDialog* dialog) {
 
 // ------------------------------------------------------------- BookingDialog
 
-BookingDialog::BookingDialog(const gc::GameCenter& center, int preselected_resource_id, QWidget* parent)
+BookingDialog::BookingDialog(const gc::GameCenter& center, int preselected_resource_id, QWidget* parent,
+                             const gc::Booking* editing)
     : QDialog(parent) {
-    setWindowTitle("Бронирование");
+    setWindowTitle(editing ? "Изменение брони" : "Бронирование");
     setMinimumWidth(400);
     auto* form = new QFormLayout(this);
 
@@ -45,9 +49,14 @@ BookingDialog::BookingDialog(const gc::GameCenter& center, int preselected_resou
         }
         ++index;
     }
-    start_ = new QDateTimeEdit(QDateTime::currentDateTime().addSecs(3600), this);
+
+    // Прошедшие дату и время выбрать нельзя: минимум - текущая минута.
+    QDateTime now = QDateTime::currentDateTime();
+    now.setTime(QTime(now.time().hour(), now.time().minute()));
+    start_ = new QDateTimeEdit(now.addSecs(3600), this);
     start_->setCalendarPopup(true);
     start_->setDisplayFormat("yyyy-MM-dd HH:mm");
+    start_->setMinimumDateTime(now);
     minutes_ = new QSpinBox(this);
     minutes_->setRange(30, 600);
     minutes_->setSingleStep(30);
@@ -55,6 +64,16 @@ BookingDialog::BookingDialog(const gc::GameCenter& center, int preselected_resou
     minutes_->setSuffix(" мин");
     guests_ = new QSpinBox(this);
     guests_->setRange(1, 100);
+
+    if (editing != nullptr) {
+        resource_->setEnabled(false);
+        const long long total = editing->slot().start();
+        const QDate date = QDate(1970, 1, 1).addDays(static_cast<int>(total / gc::kMinutesPerDay));
+        const int minute_of_day = static_cast<int>(total % gc::kMinutesPerDay);
+        start_->setDateTime(QDateTime(date, QTime(minute_of_day / 60, minute_of_day % 60)));
+        minutes_->setValue(editing->slot().duration());
+        guests_->setValue(editing->guests());
+    }
 
     form->addRow("Ресурс:", resource_);
     form->addRow("Начало:", start_);
@@ -77,6 +96,40 @@ int BookingDialog::minutes() const {
 
 int BookingDialog::guests() const {
     return guests_->value();
+}
+
+// ------------------------------------------------------- AlternativesDialog
+
+AlternativesDialog::AlternativesDialog(const QString& message, const QStringList& options, QWidget* parent)
+    : QDialog(parent) {
+    setWindowTitle("Не получилось — есть варианты");
+    setMinimumWidth(520);
+    auto* layout = new QVBoxLayout(this);
+
+    auto* error = new QLabel(message, this);
+    error->setWordWrap(true);
+    layout->addWidget(error);
+    auto* title = new QLabel("Рекомендуем (двойной щелчок — выбрать):", this);
+    title->setObjectName("sectionTitle");
+    layout->addWidget(title);
+
+    list_ = new QListWidget(this);
+    list_->addItems(options);
+    list_->setCurrentRow(0);
+    layout->addWidget(list_);
+    connect(list_, &QListWidget::itemDoubleClicked, this, [this] { accept(); });
+
+    auto* buttons = new QDialogButtonBox(this);
+    auto* choose = buttons->addButton("Выбрать", QDialogButtonBox::AcceptRole);
+    choose->setObjectName("accent");
+    buttons->addButton("Закрыть", QDialogButtonBox::RejectRole);
+    connect(buttons, &QDialogButtonBox::accepted, this, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    layout->addWidget(buttons);
+}
+
+int AlternativesDialog::chosen() const {
+    return list_->currentRow();
 }
 
 // --------------------------------------------------------- AddResourceDialog

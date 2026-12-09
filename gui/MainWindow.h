@@ -19,9 +19,11 @@ class QDateEdit;
 class QDateTimeEdit;
 class QDoubleSpinBox;
 class QFrame;
+class QGridLayout;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QResizeEvent;
 class QListWidgetItem;
 class QPlainTextEdit;
 class QProgressBar;
@@ -47,6 +49,9 @@ public:
 
     bool logout_requested() const { return logout_requested_; }
 
+protected:
+    void resizeEvent(QResizeEvent* event) override;
+
 private:
     // ----- каркас (MainWindow.cpp) -----
     void build_header(QVBoxLayout* content_layout);
@@ -69,6 +74,15 @@ private:
     void on_book_clicked(int preselected_resource_id);
     void on_deposit_clicked();
     void on_cancel_booking_clicked();
+    void on_edit_booking_clicked();
+    void open_booking(int booking_id);
+    void cancel_booking_by_id(int booking_id);
+    void edit_booking_by_id(int booking_id);
+    // Бронирование с подсказками: при отказе предлагает другие ресурсы или время.
+    void book_resource(int resource_id, gc::Minutes start, int minutes, int guests);
+    void start_session_on(int resource_id, int minutes, int guests);
+    void offer_alternatives(const QString& error, int resource_id, const gc::TimeSlot& slot, int guests,
+                            const std::function<void(const gc::Alternative&)>& apply);
     void on_generate_event_clicked();
     void on_book_event_clicked();
 
@@ -79,7 +93,8 @@ private:
     void refresh_shop();
     void refresh_stock();
     void refresh_profile();
-    void on_shop_item_clicked(int product_id);
+    void on_buy_clicked(int product_id, int quantity);
+    int shop_columns() const;
     void on_add_product();
     void on_restock_product();
     void on_remove_product();
@@ -179,8 +194,15 @@ private:
     gc::EventRequest generated_request_;
 
     // магазин / склад / профиль
-    QListWidget* shop_list_ = nullptr;
+    QScrollArea* shop_scroll_ = nullptr;
+    QWidget* shop_container_ = nullptr;
+    QGridLayout* shop_grid_ = nullptr;
+    QComboBox* shop_category_ = nullptr;
+    QLineEdit* shop_search_ = nullptr;
     QLabel* shop_info_ = nullptr;
+    QString shop_signature_;
+    int shop_cols_ = 0;
+    QWidget* shop_page_ = nullptr;
     QTableWidget* stock_table_ = nullptr;
     QProgressBar* profile_progress_ = nullptr;
     QLabel* profile_next_ = nullptr;

@@ -173,10 +173,12 @@ void GameCenter::add_resource(std::shared_ptr<Resource> resource) {
 }
 
 void GameCenter::remove_resource(int resource_id) {
+    const Minutes now = timeutil::now_minutes();
     for (const auto& booking : bookings_.values()) {
         const auto ids = booking->resource_ids();
-        if (std::find(ids.begin(), ids.end(), resource_id) != ids.end()) {
-            throw ResourceUnavailableException("Нельзя удалить ресурс: есть связанные бронирования");
+        // Завершённые брони удалению ресурса не мешают.
+        if (booking->slot().end() > now && std::find(ids.begin(), ids.end(), resource_id) != ids.end()) {
+            throw ResourceUnavailableException("Нельзя удалить ресурс: есть текущие или будущие бронирования");
         }
     }
     resources_.remove_item(resource_id);
@@ -356,6 +358,122 @@ std::shared_ptr<Booking> GameCenter::create_booking(int client_id, int resource_
     return booking;
 }
 
+std::shared_ptr<Booking> GameCenter::update_booking(int booking_id, int requester_id, const TimeSlot& slot,
+                                                    int guests, Minutes now) {
+    const auto booking = bookings_.get(booking_id);
+    if (requester_id >= 0 && booking->client_id() != requester_id) {
+        throw AccessDeniedException("Нельзя изменить чужую бронь");
+    }
+    if (std::dynamic_pointer_cast<EventBooking>(booking)) {
+        throw InvalidInputException("Мероприятие нельзя изменить: отмените его и создайте заново");
+    }
+    if (booking->slot().start() <= now) {
+        throw InvalidInputException("Бронь уже началась, изменение невозможно");
+    }
+    require_future(slot, now);
+
+    const auto client = get_client(booking->client_id());
+    const auto resource = resources_.get(booking->resource_id());
+    if (guests < 1 || guests > resource->capacity()) {
+        throw InvalidInputException("Количество участников должно быть от 1 до " +
+                                    std::to_string(resource->capacity()));
+    }
+    validate_zone_age(client->age_on(slot.start() / kMinutesPerDay), *resource);
+    check_age_validity(*client, slot);
+    if (!is_resource_free(resource->id(), slot, booking_id)) {
+        throw BookingConflictException("Ресурс \"" + resource->name() + "\" уже занят в это время");
+    }
+
+    const Money new_price = quote(*client, *resource, slot, guests);
+    const Money old_price = booking->price();
+    if (new_price.cents() > old_price.cents()) {
+        withdraw(client->id(), new_price - old_price, "Доплата за изменение брони #" + std::to_string(booking_id),
+                 now, "booking");
+    } else if (new_price.cents() < old_price.cents()) {
+        const Money back = old_price - new_price;
+        client->add_funds(back);
+        log_.record(client->id(), now, TransactionType::Refund, back,
+                    "Возврат при изменении брони #" + std::to_string(booking_id));
+    }
+    booking->reschedule(slot, guests, new_price);
+    log_activity(now, "Изменена бронь #" + std::to_string(booking_id) + ": " + resource->name() + ", " +
+                          timeutil::format_datetime(slot.start()) + " (" + new_price.to_string() + ")");
+    return booking;
+}
+
+Minutes GameCenter::earliest_free_start(int resource_id, Minutes from, int duration) const {
+    constexpr Minutes kStep = 15;
+    const Minutes first = (from + kStep - 1) / kStep * kStep;
+    for (Minutes start = first; start < first + 2 * kMinutesPerDay; start += kStep) {
+        if (is_resource_free(resource_id, TimeSlot(start, duration))) {
+            return start;
+        }
+    }
+    return -1;
+}
+
+std::vector<Alternative> GameCenter::suggest_alternatives(int client_id, int resource_id, const TimeSlot& slot,
+                                                          int guests, std::size_t limit) const {
+    std::vector<Alternative> result;
+    const auto client = get_client(client_id);
+    const auto original = resources_.find(resource_id);
+    // Ночью несовершеннолетним нельзя ничего - рекомендовать нечего.
+    if (client->age_on(slot.start() / kMinutesPerDay) < kAdultAge && slot.touches_night()) {
+        return result;
+    }
+
+    // 1) То же время на другом ресурсе: сначала того же вида, затем остальные, дешевле - раньше.
+    std::vector<std::pair<std::pair<int, long long>, std::shared_ptr<Resource>>> candidates;
+    for (const auto& resource : resources_.values()) {
+        if (resource->id() == resource_id || !resource->is_available() || guests > resource->capacity() ||
+            !resource->allows_age(client->age_on(slot.start() / kMinutesPerDay)) ||
+            !is_resource_free(resource->id(), slot)) {
+            continue;
+        }
+        const Money price = quote(*client, *resource, slot, guests);
+        if (price.cents() > client->balance().cents()) {
+            continue;
+        }
+        const int same_kind = (original && resource->kind() == original->kind()) ? 0 : 1;
+        candidates.push_back({{same_kind, price.cents()}, resource});
+    }
+    std::sort(candidates.begin(), candidates.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+
+    // 2) Ближайшее свободное время на исходном ресурсе - первой рекомендацией.
+    if (original && original->is_available() && guests <= original->capacity()) {
+        const Minutes next = earliest_free_start(resource_id, slot.start(), slot.duration());
+        if (next >= 0 && next != slot.start()) {
+            const TimeSlot moved(next, slot.duration());
+            const bool night_ok = client->age_on(next / kMinutesPerDay) >= kAdultAge || !moved.touches_night();
+            if (night_ok && quote(*client, *original, moved, guests).cents() <= client->balance().cents()) {
+                result.push_back({resource_id, next, "то же место, ближайшее свободное время"});
+            }
+        }
+    }
+    for (const auto& candidate : candidates) {
+        if (result.size() >= limit) {
+            break;
+        }
+        const bool same = candidate.first.first == 0;
+        result.push_back({candidate.second->id(), slot.start(),
+                          same ? "тот же вид, в желаемое время" : "другой вид, в желаемое время"});
+    }
+    return result;
+}
+
+Money GameCenter::refund_amount(int booking_id, Minutes now) const {
+    const auto booking = bookings_.get(booking_id);
+    const Minutes minutes_left = booking->slot().start() - now;
+    double refund_share = 0.0;
+    if (minutes_left >= 24 * 60) {
+        refund_share = 1.0;
+    } else if (minutes_left >= 2 * 60) {
+        refund_share = 0.5;
+    }
+    return booking->price() * refund_share;
+}
+
 Money GameCenter::cancel_booking(int booking_id, int requester_id, Minutes now) {
     const auto booking = bookings_.get(booking_id);
     if (requester_id >= 0 && booking->client_id() != requester_id) {
@@ -366,14 +484,7 @@ Money GameCenter::cancel_booking(int booking_id, int requester_id, Minutes now) 
         throw InvalidInputException("Бронь уже началась, отмена невозможна");
     }
 
-    // Правила возврата: >= 24 ч - 100%, >= 2 ч - 50%, иначе без возврата.
-    double refund_share = 0.0;
-    if (minutes_left >= 24 * 60) {
-        refund_share = 1.0;
-    } else if (minutes_left >= 2 * 60) {
-        refund_share = 0.5;
-    }
-    const Money refund = booking->price() * refund_share;
+    const Money refund = refund_amount(booking_id, now);
     if (refund.cents() > 0) {
         get_client(booking->client_id())->add_funds(refund);
         log_.record(booking->client_id(), now, TransactionType::Refund, refund,

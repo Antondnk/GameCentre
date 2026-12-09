@@ -73,9 +73,9 @@ std::vector<TimelineView::Segment> TimelineView::segments_for(int resource_id) c
     const gc::Minutes day_end = day_start + gc::kMinutesPerDay;
 
     const auto add = [&](int kind, gc::Minutes start, gc::Minutes end, const QString& label,
-                         const QString& tooltip) {
+                         const QString& tooltip, int booking_id) {
         if (end > day_start && start < day_end) {
-            result.push_back(Segment{kind, start, end, label, tooltip});
+            result.push_back(Segment{kind, start, end, label, tooltip, booking_id});
         }
     };
 
@@ -94,14 +94,17 @@ std::vector<TimelineView::Segment> TimelineView::segments_for(int resource_id) c
                 if (!hide) {
                     tip += "\n" + qs(event->title()) + "\n" + qs(item.activity);
                 }
-                add(1, item.slot.start(), item.slot.end(), who, tip);
+                add(1, item.slot.start(), item.slot.end(), who, tip + (hide ? QString() : QString("\n(щёлкните, чтобы открыть)")),
+                    hide ? -1 : booking->id());
             }
         } else if (booking->resource_id() == resource_id) {
             QString tip = who + "\n" + hhmm(booking->slot().start()) + " – " + hhmm(booking->slot().end());
             if (!hide) {
                 tip += "\nСтоимость: " + qs(booking->price().to_string());
             }
-            add(0, booking->slot().start(), booking->slot().end(), who, tip);
+            add(0, booking->slot().start(), booking->slot().end(), who,
+                tip + (hide ? QString() : QString("\n(щёлкните, чтобы изменить или отменить)")),
+                hide ? -1 : booking->id());
         }
     }
 
@@ -110,9 +113,9 @@ std::vector<TimelineView::Segment> TimelineView::segments_for(int resource_id) c
         const gc::Minutes now = gc::timeutil::now_minutes();
         if (resource->status() == gc::ResourceStatus::Occupied && resource->occupied_until() > now) {
             add(2, now, resource->occupied_until(), "Сеанс",
-                "Идёт сеанс до " + hhmm(resource->occupied_until()));
+                "Идёт сеанс до " + hhmm(resource->occupied_until()), -1);
         } else if (resource->status() == gc::ResourceStatus::Maintenance) {
-            add(3, day_start, day_end, "Обслуживание", "Ресурс на техническом обслуживании");
+            add(3, day_start, day_end, "Обслуживание", "Ресурс на техническом обслуживании", -1);
         }
     }
     return result;
@@ -173,7 +176,7 @@ void TimelineView::paintEvent(QPaintEvent*) {
             const QString text = painter.fontMetrics().elidedText(segment.label, Qt::ElideRight,
                                                                   static_cast<int>(bar.width()) - 10);
             painter.drawText(bar.adjusted(6, 0, -4, 0), static_cast<int>(Qt::AlignVCenter | Qt::AlignLeft), text);
-            hits_.push_back(Hit{bar, segment.tooltip});
+            hits_.push_back(Hit{bar, segment.tooltip, segment.booking_id});
         }
     }
 
@@ -190,9 +193,24 @@ void TimelineView::mouseMoveEvent(QMouseEvent*) {
     const QPointF position = mapFromGlobal(QCursor::pos());
     for (const Hit& hit : hits_) {
         if (hit.rect.contains(position)) {
+            setCursor(hit.booking_id >= 0 ? Qt::PointingHandCursor : Qt::ArrowCursor);
             QToolTip::showText(QCursor::pos(), hit.text, this);
             return;
         }
     }
+    setCursor(Qt::ArrowCursor);
     QToolTip::hideText();
+}
+
+void TimelineView::mousePressEvent(QMouseEvent* event) {
+    if (event->button() != Qt::LeftButton || !handler_) {
+        return;
+    }
+    const QPointF position = QPointF(event->pos());
+    for (const Hit& hit : hits_) {
+        if (hit.booking_id >= 0 && hit.rect.contains(position)) {
+            handler_(hit.booking_id);
+            return;
+        }
+    }
 }

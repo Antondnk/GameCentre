@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QDialog>
+#include <QString>
+#include <QStringList>
 
 #include <memory>
 #include <string>
@@ -14,12 +16,15 @@ class QDoubleSpinBox;
 class QFormLayout;
 class QLabel;
 class QLineEdit;
+class QListWidget;
 class QSpinBox;
 
 // Бронирование: ресурс, начало, длительность, участники.
+// Если передана существующая бронь - диалог работает как редактор (ресурс менять нельзя).
 class BookingDialog : public QDialog {
 public:
-    BookingDialog(const gc::GameCenter& center, int preselected_resource_id, QWidget* parent);
+    BookingDialog(const gc::GameCenter& center, int preselected_resource_id, QWidget* parent,
+                  const gc::Booking* editing = nullptr);
 
     int resource_id() const;
     gc::Minutes start() const;
@@ -31,6 +36,18 @@ private:
     QDateTimeEdit* start_ = nullptr;
     QSpinBox* minutes_ = nullptr;
     QSpinBox* guests_ = nullptr;
+};
+
+// Рекомендации клиенту, если выбранный ресурс нельзя забронировать или начать сеанс.
+class AlternativesDialog : public QDialog {
+public:
+    AlternativesDialog(const QString& message, const QStringList& options, QWidget* parent);
+
+    // Индекс выбранного варианта (или -1).
+    int chosen() const;
+
+private:
+    QListWidget* list_ = nullptr;
 };
 
 // Добавление ресурса любого типа (поля меняются в зависимости от типа).

@@ -27,6 +27,13 @@ struct LoyaltyLevel {
 
 // Фасад бизнес-логики: пользователи, ресурсы, магазин, бронирования, финансы, хранение.
 // Не зависит от интерфейса, поэтому одинаково подойдёт консоли и Qt GUI.
+// Рекомендация клиенту при неудачном бронировании: другой ресурс или другое время.
+struct Alternative {
+    int resource_id = 0;
+    Minutes start = 0;
+    std::string note;
+};
+
 class GameCenter {
 public:
     // ----- Пользователи -----
@@ -83,9 +90,22 @@ public:
                                             Minutes now);
     // requester_id < 0 - действие персонала (без проверки владельца брони). Возвращает сумму возврата.
     Money cancel_booking(int booking_id, int requester_id, Minutes now);
+    // Сколько вернут при отмене брони сейчас (>= 24 ч - 100 %, >= 2 ч - 50 %, иначе 0).
+    Money refund_amount(int booking_id, Minutes now) const;
     std::shared_ptr<EventBooking> create_event_booking(int client_id, const std::string& event_name,
                                                        const EventTimeline& timeline, int guests, int avg_age,
                                                        Minutes now);
+    // Изменение брони (время, длительность, участники). Разницу в цене списывает или возвращает.
+    // requester_id < 0 - действие персонала. Обычные брони изменяются только до начала.
+    std::shared_ptr<Booking> update_booking(int booking_id, int requester_id, const TimeSlot& slot, int guests,
+                                            Minutes now);
+    // Ближайшее время начала (шаг 15 минут, не раньше from), когда ресурс свободен на duration минут.
+    // Возвращает -1, если за двое суток свободного окна нет.
+    Minutes earliest_free_start(int resource_id, Minutes from, int duration) const;
+    // Подбор рекомендаций: то же время на другом подходящем ресурсе (возраст, вместимость, баланс)
+    // и ближайшее свободное время на исходном ресурсе.
+    std::vector<Alternative> suggest_alternatives(int client_id, int resource_id, const TimeSlot& slot, int guests,
+                                                  std::size_t limit = 5) const;
     EventTimeline generate_event_timeline(const EventRequest& request) const;
 
     // ----- Журнал действий -----

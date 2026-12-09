@@ -29,6 +29,9 @@ public:
     virtual std::string title() const { return "Бронь ресурса"; }
     virtual std::string serialize() const;
 
+    // Перенос брони: новое время, число участников и пересчитанная стоимость.
+    void reschedule(const TimeSlot& slot, int guests, const Money& price);
+
 protected:
     std::vector<std::string> base_fields(const std::string& tag) const;
 

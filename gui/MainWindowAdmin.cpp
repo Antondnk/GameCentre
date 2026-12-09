@@ -340,7 +340,7 @@ void MainWindow::refresh_analytics() {
 
     bars.clear();
     for (const gc::NamedValue& item : report.revenue_by_category) {
-        bars.push_back({qs(gc::category_title(item.name)), item.value, bar_text(item.value)});
+        bars.push_back({qs(item.name), item.value, bar_text(item.value)});
     }
     chart_categories_->set_data(std::move(bars));
 
