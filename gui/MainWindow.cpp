@@ -193,6 +193,7 @@ void MainWindow::build_dashboard_page() {
     auto* page = new QWidget(stack_);
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(12);  // одинаковые отступы между карточками, графиками и таблицей
 
     struct CardDef {
         const char* key;
@@ -217,7 +218,11 @@ void MainWindow::build_dashboard_page() {
     }
 
     auto* grid = new QGridLayout();
-    grid->setSpacing(12);
+    grid->setHorizontalSpacing(12);
+    grid->setVerticalSpacing(12);
+    for (int column = 0; column < 4; ++column) {
+        grid->setColumnStretch(column, 1);  // все карточки одной ширины
+    }
     int index = 0;
     for (const CardDef& def : cards) {
         QLabel* value = nullptr;
@@ -230,6 +235,7 @@ void MainWindow::build_dashboard_page() {
     layout->addLayout(grid);
 
     auto* middle = new QHBoxLayout();
+    middle->setSpacing(12);
     dash_revenue_chart_ = new ChartWidget(page);
     dash_revenue_chart_->setMinimumHeight(190);
     dash_hours_chart_ = new ChartWidget(page);

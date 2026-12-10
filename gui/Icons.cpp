@@ -302,6 +302,9 @@ QPixmap make_icon_pixmap(const QString& tag, const QColor& color, int size) {
     painter.setBrush(Qt::NoBrush);
     draw_tag(painter, tag, color);
     painter.end();
+    // Пиксмап нарисован в двойном размере: сообщаем Qt, что логический размер равен size,
+    // иначе иконка показывается в 2 раза больше и обрезается рамкой.
+    pixmap.setDevicePixelRatio(2.0);
     return pixmap;
 }
 
