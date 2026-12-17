@@ -1,31 +1,64 @@
-// Страница настроек: тема, акцент, размер шрифта, название клуба, резервная копия данных.
-#include "MainWindow.h"
+#include "SettingsPage.h"
 
 #include <QColorDialog>
 #include <QComboBox>
+#include <QDate>
+#include <QDateEdit>
 #include <QDateTime>
+#include <QDateTimeEdit>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
+#include <QFont>
 #include <QFormLayout>
+#include <QFrame>
+#include <QGridLayout>
+#include <QGroupBox>
 #include <QHBoxLayout>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
+#include <QResizeEvent>
+#include <QScrollArea>
+#include <QShowEvent>
 #include <QSpinBox>
+#include <QStringList>
+#include <QTableWidget>
 #include <QTimer>
 #include <QUrl>
-#include <QStackedWidget>
 #include <QVBoxLayout>
 
+#include <algorithm>
+#include <set>
+
+#include "Analytics.h"
+#include "BookingActions.h"
+#include "ChartWidget.h"
+#include "Dialogs.h"
+#include "Exceptions.h"
 #include "GuiUtils.h"
 #include "Icons.h"
+#include "Report.h"
 #include "Theme.h"
+#include "TimeUtils.h"
+#include "TimelineView.h"
 
-void MainWindow::build_settings_page() {
-    auto* page = new QWidget(stack_);
+
+SettingsPage::SettingsPage(AppContext& ctx, QWidget* parent)
+    : BasePage(ctx, parent) {
+    build();
+}
+
+void SettingsPage::build() {
+    QWidget* page = this;
     auto* layout = new QVBoxLayout(page);
     layout->setContentsMargins(0, 0, 0, 0);
 
@@ -36,7 +69,7 @@ void MainWindow::build_settings_page() {
     for (const Palette& palette : theme_presets()) {
         theme_combo_->addItem(palette.name);
     }
-    theme_combo_->setCurrentText(settings_.theme);
+    theme_combo_->setCurrentText(ctx_.settings.theme);
     form->addRow("Тема:", theme_combo_);
 
     auto* accent_row = new QHBoxLayout();
@@ -46,24 +79,24 @@ void MainWindow::build_settings_page() {
     accent_row->addWidget(reset);
     accent_row->addStretch();
     form->addRow("Акцентный цвет:", accent_row);
-    pending_accent_ = settings_.accent;
+    pending_accent_ = ctx_.settings.accent;
     if (!pending_accent_.isEmpty()) {
         accent_button_->setText(pending_accent_);
     }
 
     font_spin_ = new QSpinBox(page);
     font_spin_->setRange(10, 20);
-    font_spin_->setValue(settings_.font_px);
+    font_spin_->setValue(ctx_.settings.font_px);
     font_spin_->setSuffix(" px");
     form->addRow("Размер шрифта:", font_spin_);
 
     refresh_spin_ = new QSpinBox(page);
     refresh_spin_->setRange(2, 60);
-    refresh_spin_->setValue(settings_.refresh_sec);
+    refresh_spin_->setValue(ctx_.settings.refresh_sec);
     refresh_spin_->setSuffix(" сек");
     form->addRow("Автообновление карты:", refresh_spin_);
 
-    club_edit_ = new QLineEdit(settings_.club_name, page);
+    club_edit_ = new QLineEdit(ctx_.settings.club_name, page);
     if (is_owner()) {
         form->addRow("Название клуба:", club_edit_);
     } else {
@@ -78,7 +111,7 @@ void MainWindow::build_settings_page() {
     layout->addSpacing(12);
     auto* data_title = make_section_title("Данные", page);
     layout->addWidget(data_title);
-    auto* path_label = new QLabel("Папка данных: " + QDir(QString::fromStdString(data_dir_)).absolutePath(), page);
+    auto* path_label = new QLabel("Папка данных: " + QDir(QString::fromStdString(ctx_.data_dir)).absolutePath(), page);
     path_label->setObjectName("muted");
     path_label->setWordWrap(true);
     path_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -104,11 +137,10 @@ void MainWindow::build_settings_page() {
     connect(apply, &QPushButton::clicked, this, [this] { on_apply_settings(); });
     connect(open_folder, &QPushButton::clicked, this, [this] { on_open_data_folder(); });
     connect(backup, &QPushButton::clicked, this, [this] { on_backup_data(); });
-    add_page("Настройки", "SETTINGS", page);
 }
 
-void MainWindow::on_pick_accent() {
-    const QColor start = pending_accent_.isEmpty() ? QColor(resolve_palette(settings_).accent) : QColor(pending_accent_);
+void SettingsPage::on_pick_accent() {
+    const QColor start = pending_accent_.isEmpty() ? QColor(resolve_palette(ctx_.settings).accent) : QColor(pending_accent_);
     const QColor color = QColorDialog::getColor(start, this, "Акцентный цвет");
     if (color.isValid()) {
         pending_accent_ = color.name();
@@ -116,44 +148,40 @@ void MainWindow::on_pick_accent() {
     }
 }
 
-void MainWindow::on_reset_accent() {
+void SettingsPage::on_reset_accent() {
     pending_accent_.clear();
     accent_button_->setText("Выбрать цвет…");
 }
 
-void MainWindow::on_apply_settings() {
-    settings_.theme = theme_combo_->currentText();
-    settings_.accent = pending_accent_;
-    settings_.font_px = font_spin_->value();
-    settings_.refresh_sec = refresh_spin_->value();
+void SettingsPage::on_apply_settings() {
+    ctx_.settings.theme = theme_combo_->currentText();
+    ctx_.settings.accent = pending_accent_;
+    ctx_.settings.font_px = font_spin_->value();
+    ctx_.settings.refresh_sec = refresh_spin_->value();
     if (is_owner()) {
-        settings_.club_name =
+        ctx_.settings.club_name =
             club_edit_->text().trimmed().isEmpty() ? QString("GAME CENTER") : club_edit_->text().trimmed();
     }
 
-    QDir().mkpath(QString::fromStdString(data_dir_));
-    settings_.save(settings_path_);
-    apply_theme(settings_);
+    QDir().mkpath(QString::fromStdString(ctx_.data_dir));
+    ctx_.settings.save(ctx_.settings_path);
+    apply_theme(ctx_.settings);
 
-    logo_label_->setText(settings_.club_name);
-    timer_->start(settings_.refresh_sec * 1000);
-    zone_state_cache_.clear();  // принудительно перекрасить кнопки зон
-    update_nav_icons();
-    refresh_all();
+    emit settings_applied();  // главное окно обновит логотип, таймер, значки и страницы
     if (!is_client()) {
         note("Изменены настройки оформления");
         commit();
     }
 }
 
-void MainWindow::on_open_data_folder() {
-    const QString path = QDir(QString::fromStdString(data_dir_)).absolutePath();
+void SettingsPage::on_open_data_folder() {
+    const QString path = QDir(QString::fromStdString(ctx_.data_dir)).absolutePath();
     QDir().mkpath(path);
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
 }
 
-void MainWindow::on_backup_data() {
-    const QDir source(QString::fromStdString(data_dir_));
+void SettingsPage::on_backup_data() {
+    const QDir source(QString::fromStdString(ctx_.data_dir));
     const QString stamp = QDateTime::currentDateTime().toString("yyyy-MM-dd_HH-mm-ss");
     const QString target_path = source.absoluteFilePath("backup_" + stamp);
     if (!QDir().mkpath(target_path)) {
