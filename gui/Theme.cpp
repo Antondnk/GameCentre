@@ -1,5 +1,13 @@
 #include "Theme.h"
 
+#include <QColor>
+#include <QDir>
+#include <QFile>
+#include <QPainter>
+#include <QPixmap>
+#include <QPolygonF>
+#include <QStandardPaths>
+
 namespace {
 
 Palette g_current = {"Тёмная", "#11131a", "#0c0e14", "#1a1d29", "#222636", "#2b3150",
@@ -82,6 +90,32 @@ QToolTip { background-color: @panel2@; color: @text@; border: 1px solid @accent@
 QMessageBox QLabel { color: @text@; }
 )";
 
+
+// Рисует стрелку (треугольник) нужного цвета в PNG-файл и возвращает путь для стилей.
+// Свои стрелки нужны, потому что при стилизации рамки Qt перестаёт рисовать стандартные.
+QString arrow_image(const QString& color, bool up) {
+    const QString dir = QDir(QStandardPaths::writableLocation(QStandardPaths::TempLocation)).filePath("gamecenter_arrows");
+    QDir().mkpath(dir);
+    const QString path = QDir(dir).filePath(QString("%1_%2.png").arg(up ? "up" : "down", QString(color).remove('#')));
+    if (!QFile::exists(path)) {
+        QPixmap pixmap(24, 24);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(QColor(color));
+        QPolygonF triangle;
+        if (up) {
+            triangle << QPointF(5, 16) << QPointF(19, 16) << QPointF(12, 7);
+        } else {
+            triangle << QPointF(5, 8) << QPointF(19, 8) << QPointF(12, 17);
+        }
+        painter.drawPolygon(triangle);
+        painter.end();
+        pixmap.save(path, "PNG");
+    }
+    return QDir::fromNativeSeparators(path);
+}
 }  // namespace
 
 const std::vector<Palette>& theme_presets() {
@@ -129,6 +163,28 @@ QString build_stylesheet(const Palette& palette, int font_px) {
     sheet.replace("@accent@", palette.accent);
     sheet.replace("@selected@", palette.selected);
     sheet.replace("@font@", QString::number(font_px));
+    // Кнопки и стрелки полей ввода: без этого в светлой теме они пропадают.
+    const QString up = arrow_image(palette.muted, true);
+    const QString down = arrow_image(palette.muted, false);
+    sheet += QString(R"(
+QSpinBox, QDoubleSpinBox, QDateTimeEdit, QDateEdit { padding-right: 22px; }
+QSpinBox::up-button, QDoubleSpinBox::up-button, QDateTimeEdit::up-button, QDateEdit::up-button {
+    subcontrol-origin: border; subcontrol-position: top right; width: 20px; border: none;
+    border-top-right-radius: 6px; background: transparent; }
+QSpinBox::down-button, QDoubleSpinBox::down-button, QDateTimeEdit::down-button, QDateEdit::down-button {
+    subcontrol-origin: border; subcontrol-position: bottom right; width: 20px; border: none;
+    border-bottom-right-radius: 6px; background: transparent; }
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover, QDateTimeEdit::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover, QDateTimeEdit::down-button:hover {
+    background-color: %1; }
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow, QDateTimeEdit::up-arrow, QDateEdit::up-arrow {
+    image: url(%2); width: 12px; height: 12px; }
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow, QDateTimeEdit::down-arrow, QDateEdit::down-arrow {
+    image: url(%3); width: 12px; height: 12px; }
+QComboBox { padding-right: 24px; }
+QComboBox::drop-down { subcontrol-origin: padding; subcontrol-position: center right; width: 22px; border: none; }
+QComboBox::down-arrow { image: url(%3); width: 12px; height: 12px; }
+)").arg(palette.hover, up, down);
     return sheet;
 }
 
